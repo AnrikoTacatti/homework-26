@@ -1,0 +1,72 @@
+// gRPC-контракт Wallet Service.
+// Payment Service вызывает эти методы как шаги саги:
+// Reserve блокирует средства, Commit списывает их и зачисляет получателю, Cancel снимает блокировку.
+// Все методы идемпотентны, поэтому при UNAVAILABLE / DEADLINE_EXCEEDED вызов можно повторить.
+
+syntax = "proto3";
+
+package wallet.v1;
+
+service WalletService {
+  // Блокирует средства. Повтор с тем же payment_id возвращает тот же резерв.
+  rpc Reserve(ReserveRequest) returns (ReserveResponse);
+  // Записывает в Ledger проводки списания и зачисления и снимает резерв
+  // в одной локальной транзакции. Идемпотентен.
+  // При выводе на карту to_wallet_id — системный счёт psp-clearing.
+  rpc Commit(CommitRequest) returns (CommitResponse);
+  // Компенсация саги: снимает блокировку. Идемпотентен.
+  rpc Cancel(CancelRequest) returns (CancelResponse);
+  // Пополнение с карты: проводки psp-clearing → кошелёк. Повтор с тем же operation_id ничего не меняет.
+  rpc Credit(CreditRequest) returns (CreditResponse);
+}
+
+message Money {
+  int64 amount_minor = 1;  // Сумма в минорных единицах: 100000 = 1000,00 RUB
+  string currency = 2;     // Код ISO 4217
+}
+
+enum ReservationStatus {
+  RESERVATION_STATUS_UNSPECIFIED = 0;
+  RESERVATION_STATUS_RESERVED = 1;
+  RESERVATION_STATUS_COMMITTED = 2;
+  RESERVATION_STATUS_CANCELLED = 3;
+}
+
+message ReserveRequest {
+  string payment_id = 1;  // Ключ идемпотентности
+  string wallet_id = 2;
+  Money money = 3;
+}
+
+message ReserveResponse {
+  string reservation_id = 1;
+  ReservationStatus status = 2;
+  int64 expires_at_unix = 3;  // После этого времени резерв снимается автоматически
+}
+
+message CommitRequest {
+  string reservation_id = 1;
+  string to_wallet_id = 2;
+}
+
+message CommitResponse {
+  ReservationStatus status = 1;
+}
+
+message CancelRequest {
+  string reservation_id = 1;
+}
+
+message CancelResponse {
+  ReservationStatus status = 1;
+}
+
+message CreditRequest {
+  string operation_id = 1;  // topupId, ключ идемпотентности
+  string wallet_id = 2;
+  Money money = 3;
+}
+
+message CreditResponse {
+  int64 balance_minor = 1;  // Баланс кошелька после зачисления
+}

@@ -1,0 +1,710 @@
+openapi: 3.0.3
+
+info:
+  title: Платёжный сервис — внешний REST API
+  version: 1.0.0
+  description: |
+    Внешнее API для web и мобильных клиентов. Все запросы идут через API Gateway.
+
+    **Деньги.** Суммы передаются целым числом в минорных единицах валюты
+    (`amountMinor`) вместе с кодом ISO 4217 (`currency`).
+    `100000` с `RUB` означает 1000,00 ₽. Дробные числа не используются,
+    чтобы избежать ошибок округления.
+
+    **Авторизация.** Заголовок `Authorization: Bearer <accessToken>` обязателен
+    для всех запросов, кроме входа и вебхука PSP. `userId` берётся из токена,
+    а не из параметров запроса.
+
+    **Ошибки.** Все ответы 4xx и 5xx имеют один формат — схема `Error`.
+
+servers:
+  - url: https://api.example.com/api/v1
+    description: Версия 1. Несовместимые изменения выходят в /api/v2.
+
+tags:
+  - name: Auth
+    description: Вход и токены (Authorization Service)
+  - name: Payments
+    description: Переводы, пополнения, выводы (Payment Service)
+  - name: Wallets
+    description: Кошельки и баланс (Wallet Service)
+  - name: Transactions
+    description: История операций (Transaction History Service)
+  - name: PSP
+    description: Вебхуки внешнего платёжного провайдера (PSP Gateway Service)
+
+# Применяется ко всем операциям. Где авторизация не нужна, операция переопределит: security: []
+security:
+  - bearerAuth: []
+
+paths:
+  /auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Войти и получить JWT-токены
+      security: []   # токена ещё нет — его выдаёт этот запрос
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LoginRequest' }
+            example: { login: user@example.com, password: password123 }
+      responses:
+        '200':
+          description: Вход выполнен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenPair' }
+              example: { accessToken: eyJhbGciOi..., refreshToken: eyJhbGciOi..., expiresIn: 900 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401':
+          description: Неверный логин или пароль (INVALID_CREDENTIALS)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                error: { code: INVALID_CREDENTIALS, message: Неверный логин или пароль, traceId: 4bf92f3577b34da6 }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /payments:
+    post:
+      tags: [Payments]
+      operationId: createPayment
+      summary: Создать перевод между кошельками
+      description: |
+        Запускает сагу перевода: антифрод → резерв → списание и зачисление.
+        Если сага успела завершиться — ответ `201` с итогом.
+        Если нет — `202 PROCESSING`; итог клиент получает по SSE
+        (`GET /payments/{paymentId}/events`) или опросом `GET /payments/{paymentId}`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreatePaymentRequest' }
+            example:
+              fromWalletId: wallet-1
+              toWalletId: wallet-2
+              amountMinor: 100000
+              currency: RUB
+      responses:
+        '201':
+          description: Платёж завершён успешно
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+              example: { paymentId: pay-123, status: COMPLETED }
+        '202':
+          description: Платёж принят и ещё выполняется
+          headers:
+            Retry-After:
+              description: Через сколько секунд опросить статус, если SSE недоступен
+              schema: { type: integer, example: 2 }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+              example: { paymentId: pay-123, status: PROCESSING }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/WalletNotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '422':
+          description: Платёж не может быть выполнен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                insufficientFunds:
+                  summary: Недостаточно средств
+                  value:
+                    error: { code: INSUFFICIENT_FUNDS, message: Недостаточно средств на кошельке, traceId: 4bf92f3577b34da6, details: { walletId: wallet-1 } }
+                declined:
+                  summary: Отклонён антифродом
+                  value:
+                    error: { code: PAYMENT_DECLINED, message: Платёж отклонён, traceId: 4bf92f3577b34da6 }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /payments/{paymentId}:
+    get:
+      tags: [Payments]
+      operationId: getPayment
+      summary: Получить статус платежа
+      description: |
+        Запасной способ узнать итог после ответа `202`, если SSE недоступен.
+        Опрашивать с интервалом из `Retry-After`, но не дольше 60 секунд.
+      parameters:
+        - $ref: '#/components/parameters/PaymentId'
+      responses:
+        '200':
+          description: Текущий статус платежа
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Payment' }
+              example: { paymentId: pay-123, status: COMPLETED }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/PaymentNotFound' }
+
+  /payments/{paymentId}/events:
+    get:
+      tags: [Payments]
+      operationId: watchPayment
+      summary: Подписаться на изменения статуса платежа (SSE)
+      description: |
+        Server-Sent Events. Первое событие — текущий статус, затем каждое изменение.
+        После финального статуса (`COMPLETED`, `DECLINED`, `FAILED`) сервер закрывает поток.
+        Данные каждого события — объект `Payment` в JSON.
+      parameters:
+        - $ref: '#/components/parameters/PaymentId'
+        - name: Accept
+          in: header
+          required: true
+          schema:
+            type: string
+            enum: [text/event-stream]
+      responses:
+        '200':
+          description: Поток событий `status`
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              example: |
+                event: status
+                data: {"paymentId":"pay-123","status":"PROCESSING"}
+
+                event: status
+                data: {"paymentId":"pay-123","status":"COMPLETED"}
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/PaymentNotFound' }
+
+  /topups:
+    post:
+      tags: [Payments]
+      operationId: createTopup
+      summary: Пополнить кошелёк с карты
+      description: |
+        Создаёт оплату в PSP и возвращает `paymentUrl`. Клиент открывает страницу PSP,
+        пользователь вводит карту там. Итог оплаты приходит от PSP вебхуком,
+        после чего деньги зачисляются на кошелёк и клиент получает push-уведомление.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTopupRequest' }
+            example: { walletId: wallet-1, amountMinor: 100000, currency: RUB }
+      responses:
+        '201':
+          description: Пополнение создано, ждём оплату на странице PSP
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Topup' }
+              example: { topupId: top-77, status: AWAITING_PAYMENT, paymentUrl: 'https://psp.example/pay/abc' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/WalletNotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '422':
+          description: Превышен лимит пополнений (LIMIT_EXCEEDED)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                error: { code: LIMIT_EXCEEDED, message: Превышен лимит пополнений, traceId: 4bf92f3577b34da6 }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/PspUnavailable' }
+
+  /withdrawals:
+    post:
+      tags: [Payments]
+      operationId: createWithdrawal
+      summary: Вывести деньги на карту
+      description: |
+        Устроен как `POST /payments`, но получатель — карта (`cardToken`), а не кошелёк.
+        Выплату выполняет банк через PSP, поэтому обычно ответ `202 PROCESSING`.
+        Итог приходит push-уведомлением и виден в истории операций.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateWithdrawalRequest' }
+            example: { fromWalletId: wallet-1, cardToken: card-tok-5f2a, amountMinor: 100000, currency: RUB }
+      responses:
+        '202':
+          description: Вывод принят, деньги заблокированы, выплата выполняется
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Withdrawal' }
+              example: { withdrawalId: wd-42, status: PROCESSING }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/WalletNotFound' }
+        '409': { $ref: '#/components/responses/IdempotencyConflict' }
+        '422':
+          description: Вывод не может быть выполнен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                insufficientFunds:
+                  summary: Недостаточно средств
+                  value:
+                    error: { code: INSUFFICIENT_FUNDS, message: Недостаточно средств на кошельке, traceId: 4bf92f3577b34da6 }
+                declined:
+                  summary: Отклонён антифродом
+                  value:
+                    error: { code: PAYMENT_DECLINED, message: Вывод отклонён, traceId: 4bf92f3577b34da6 }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/PspUnavailable' }
+
+  /psp/webhooks:
+    post:
+      tags: [PSP]
+      operationId: receivePspWebhook
+      summary: Принять итог оплаты или выплаты от PSP
+      description: |
+        Вызывает только платёжный провайдер, не клиент. API Gateway направляет запрос
+        в PSP Gateway Service, тот проверяет подпись, отсеивает повторы по `eventId`
+        и передаёт итог в Payment Service через Kafka.
+
+        PSP повторяет вебхук, пока не получит `200`. Повтор с тем же `eventId`
+        тоже получает `200` и ничего не меняет — деньги не зачисляются дважды.
+      security: []   # JWT здесь нет: подлинность проверяется подписью X-PSP-Signature
+      parameters:
+        - name: X-PSP-Signature
+          in: header
+          required: true
+          description: HMAC тела запроса, вычисленный секретным ключом, общим с PSP
+          schema:
+            type: string
+          example: sha256=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PspWebhookEvent' }
+            example: { eventId: evt-9, operationId: top-77, type: PAYMENT_SUCCEEDED, amountMinor: 100000, currency: RUB }
+      responses:
+        '200':
+          description: Вебхук принят (в том числе повтор)
+        '400':
+          description: Тело не соответствует схеме (INVALID_PAYLOAD)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                error: { code: INVALID_PAYLOAD, message: Некорректное тело вебхука, traceId: 4bf92f3577b34da6 }
+        '401':
+          description: Подпись не совпадает (INVALID_SIGNATURE)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example:
+                error: { code: INVALID_SIGNATURE, message: Неверная подпись вебхука, traceId: 4bf92f3577b34da6 }
+
+  /wallets/{walletId}:
+    get:
+      tags: [Wallets]
+      operationId: getWallet
+      summary: Получить баланс кошелька
+      parameters:
+        - name: walletId
+          in: path
+          required: true
+          schema: { type: string }
+          example: wallet-1
+      responses:
+        '200':
+          description: Текущий баланс
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Wallet' }
+              example: { walletId: wallet-1, balanceMinor: 2500000, currency: RUB }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/WalletNotFound' }
+
+  /transactions:
+    get:
+      tags: [Transactions]
+      operationId: listTransactions
+      summary: История операций текущего пользователя
+      description: |
+        Курсорная пагинация: первый запрос без `cursor`, следующий — с `nextCursor`
+        из предыдущего ответа. Новые операции сверху.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+        - name: cursor
+          in: query
+          required: false
+          description: '`nextCursor` из предыдущего ответа'
+          schema: { type: string }
+      responses:
+        '200':
+          description: Страница истории
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionPage' }
+              example:
+                items:
+                  - { transactionId: tr-101, operationId: pay-123, type: TRANSFER, amountMinor: 100000, currency: RUB, status: COMPLETED, createdAt: '2026-11-01T12:00:00Z' }
+                total: 135
+                nextCursor: eyJpZCI6InRyLTEwMSJ9
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        UUID, который клиент генерирует на каждую новую операцию.
+        Повтор с тем же ключом и тем же телом возвращает результат первого запроса.
+        Тот же ключ с другим телом — `409 IDEMPOTENCY_KEY_CONFLICT`.
+      schema:
+        type: string
+        format: uuid
+      example: 3f2b8c1e-7a4d-4e9b-9c2a-1d5e6f7a8b9c
+
+    PaymentId:
+      name: paymentId
+      in: path
+      required: true
+      description: Идентификатор платежа из ответа `POST /payments`
+      schema:
+        type: string
+      example: pay-123
+
+  schemas:
+    AmountMinor:
+      type: integer
+      format: int64
+      minimum: 1
+      description: Сумма в минорных единицах валюты (копейках)
+      example: 100000
+
+    Currency:
+      type: string
+      pattern: '^[A-Z]{3}$'
+      description: Код валюты ISO 4217
+      example: RUB
+
+    PaymentStatus:
+      type: string
+      enum: [PROCESSING, COMPLETED, DECLINED, FAILED]
+      description: |
+        Статус платежа для клиента. Внутренние шаги саги (CREATED, FRAUD_CHECKING,
+        RESERVING, COMMITTING) клиенту показываются как PROCESSING.
+        - `PROCESSING` — платёж ещё выполняется
+        - `COMPLETED` — деньги переведены
+        - `DECLINED` — отклонён антифродом, деньги не блокировались
+        - `FAILED` — не выполнен, блокировка снята или её не было
+
+    CreatePaymentRequest:
+      type: object
+      required: [fromWalletId, toWalletId, amountMinor, currency]
+      properties:
+        fromWalletId:
+          type: string
+          description: Кошелёк отправителя. Должен принадлежать пользователю из токена.
+          example: wallet-1
+        toWalletId:
+          type: string
+          description: Кошелёк получателя
+          example: wallet-2
+        amountMinor: { $ref: '#/components/schemas/AmountMinor' }
+        currency: { $ref: '#/components/schemas/Currency' }
+
+    Payment:
+      type: object
+      required: [paymentId, status]
+      properties:
+        paymentId:
+          type: string
+          example: pay-123
+        status: { $ref: '#/components/schemas/PaymentStatus' }
+
+    TopupStatus:
+      type: string
+      enum: [AWAITING_PAYMENT, COMPLETED, FAILED]
+      description: |
+        - `AWAITING_PAYMENT` — ждём, пока пользователь оплатит на странице PSP
+        - `COMPLETED` — деньги зачислены на кошелёк
+        - `FAILED` — оплата отклонена или истёк срок
+
+    CreateTopupRequest:
+      type: object
+      required: [walletId, amountMinor, currency]
+      properties:
+        walletId:
+          type: string
+          description: Кошелёк для пополнения. Должен принадлежать пользователю из токена.
+          example: wallet-1
+        amountMinor: { $ref: '#/components/schemas/AmountMinor' }
+        currency: { $ref: '#/components/schemas/Currency' }
+
+    Topup:
+      type: object
+      required: [topupId, status]
+      properties:
+        topupId:
+          type: string
+          example: top-77
+        status: { $ref: '#/components/schemas/TopupStatus' }
+        paymentUrl:
+          type: string
+          format: uri
+          description: Страница оплаты PSP. Клиент открывает её, и пользователь вводит карту там — данные карты не проходят через нашу систему.
+          example: https://psp.example/pay/abc
+
+    CreateWithdrawalRequest:
+      type: object
+      required: [fromWalletId, cardToken, amountMinor, currency]
+      properties:
+        fromWalletId:
+          type: string
+          description: Кошелёк, с которого выводим. Должен принадлежать пользователю из токена.
+          example: wallet-1
+        cardToken:
+          type: string
+          description: Токен карты, сохранённой у PSP. Номер карты в нашу систему не попадает.
+          example: card-tok-5f2a
+        amountMinor: { $ref: '#/components/schemas/AmountMinor' }
+        currency: { $ref: '#/components/schemas/Currency' }
+
+    Withdrawal:
+      type: object
+      required: [withdrawalId, status]
+      properties:
+        withdrawalId:
+          type: string
+          example: wd-42
+        status:
+          $ref: '#/components/schemas/PaymentStatus'
+
+    PspWebhookEvent:
+      type: object
+      required: [eventId, operationId, type, amountMinor, currency]
+      properties:
+        eventId:
+          type: string
+          description: Идентификатор события у PSP. По нему отсеиваются повторы.
+          example: evt-9
+        operationId:
+          type: string
+          description: Наша операция — `topupId` (оплата) или `withdrawalId` (выплата)
+          example: top-77
+        type:
+          type: string
+          enum: [PAYMENT_SUCCEEDED, PAYMENT_FAILED, PAYOUT_SUCCEEDED, PAYOUT_FAILED]
+          description: |
+            - `PAYMENT_*` — итог оплаты картой при пополнении
+            - `PAYOUT_*` — итог выплаты на карту при выводе
+        amountMinor: { $ref: '#/components/schemas/AmountMinor' }
+        currency: { $ref: '#/components/schemas/Currency' }
+
+    LoginRequest:
+      type: object
+      required: [login, password]
+      properties:
+        login:
+          type: string
+          example: user@example.com
+        password:
+          type: string
+          format: password
+          example: password123
+
+    TokenPair:
+      type: object
+      required: [accessToken, refreshToken, expiresIn]
+      properties:
+        accessToken:
+          type: string
+          description: 'JWT для заголовка `Authorization: Bearer <accessToken>`'
+        refreshToken:
+          type: string
+          description: Токен для получения нового accessToken
+        expiresIn:
+          type: integer
+          description: Срок жизни accessToken в секундах
+          example: 900
+
+    Wallet:
+      type: object
+      required: [walletId, balanceMinor, currency]
+      properties:
+        walletId:
+          type: string
+          example: wallet-1
+        balanceMinor:
+          type: integer
+          format: int64
+          description: Баланс в минорных единицах
+          example: 2500000
+        currency: { $ref: '#/components/schemas/Currency' }
+
+    Transaction:
+      type: object
+      required: [transactionId, operationId, type, amountMinor, currency, status, createdAt]
+      properties:
+        transactionId:
+          type: string
+          example: tr-101
+        operationId:
+          type: string
+          description: '`paymentId`, `topupId` или `withdrawalId`'
+          example: pay-123
+        type:
+          type: string
+          enum: [TRANSFER, TOPUP, WITHDRAWAL]
+        amountMinor: { $ref: '#/components/schemas/AmountMinor' }
+        currency: { $ref: '#/components/schemas/Currency' }
+        status:
+          type: string
+          enum: [COMPLETED, DECLINED, FAILED]
+          description: В историю попадают только завершённые операции
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-11-01T12:00:00Z'
+
+    TransactionPage:
+      type: object
+      required: [items, total, nextCursor]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Transaction' }
+        total:
+          type: integer
+          description: Всего операций у пользователя
+          example: 135
+        nextCursor:
+          type: string
+          nullable: true
+          description: Курсор следующей страницы. `null` на последней странице.
+          example: eyJpZCI6InRyLTEwMSJ9
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, traceId]
+          properties:
+            code:
+              type: string
+              description: Машиночитаемый код ошибки
+              example: INSUFFICIENT_FUNDS
+            message:
+              type: string
+              description: Текст для человека
+              example: Недостаточно средств на кошельке
+            traceId:
+              type: string
+              description: Идентификатор запроса для поиска в логах
+              example: 4bf92f3577b34da6
+            details:
+              type: object
+              additionalProperties: true
+              description: Дополнительные данные об ошибке
+              example:
+                walletId: wallet-1
+
+  # Повторяющиеся ответы с ошибками. Эндпоинты ссылаются на них через $ref.
+  responses:
+    BadRequest:
+      description: Некорректный запрос (VALIDATION_ERROR)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: VALIDATION_ERROR, message: Поле amountMinor должно быть больше 0, traceId: 4bf92f3577b34da6 }
+    Unauthorized:
+      description: Нет токена или он недействителен (UNAUTHORIZED)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: UNAUTHORIZED, message: Требуется авторизация, traceId: 4bf92f3577b34da6 }
+    Forbidden:
+      description: Ресурс принадлежит другому пользователю (FORBIDDEN)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: FORBIDDEN, message: Нет доступа к кошельку, traceId: 4bf92f3577b34da6 }
+    IdempotencyConflict:
+      description: Тот же Idempotency-Key с другим телом (IDEMPOTENCY_KEY_CONFLICT)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: IDEMPOTENCY_KEY_CONFLICT, message: Ключ уже использован с другим запросом, traceId: 4bf92f3577b34da6 }
+    WalletNotFound:
+      description: Кошелёк не найден (WALLET_NOT_FOUND)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: WALLET_NOT_FOUND, message: Кошелёк не найден, traceId: 4bf92f3577b34da6, details: { walletId: wallet-2 } }
+    PaymentNotFound:
+      description: Платёж не найден (PAYMENT_NOT_FOUND)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: PAYMENT_NOT_FOUND, message: Платёж не найден, traceId: 4bf92f3577b34da6, details: { paymentId: pay-123 } }
+    ServiceUnavailable:
+      description: Сервис временно недоступен (SERVICE_UNAVAILABLE)
+      headers:
+        Retry-After:
+          description: Через сколько секунд повторить
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: SERVICE_UNAVAILABLE, message: Сервис временно недоступен, traceId: 4bf92f3577b34da6 }
+    PspUnavailable:
+      description: Платёжный провайдер недоступен (PSP_UNAVAILABLE)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: PSP_UNAVAILABLE, message: Платёжный провайдер временно недоступен, traceId: 4bf92f3577b34da6 }
+    TooManyRequests:
+      description: Превышен лимит запросов (RATE_LIMITED)
+      headers:
+        Retry-After:
+          description: Через сколько секунд повторить
+          schema: { type: integer }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example:
+            error: { code: RATE_LIMITED, message: Слишком много запросов, traceId: 4bf92f3577b34da6 }
