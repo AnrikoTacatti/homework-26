@@ -1,0 +1,85 @@
+@startuml 01-components
+' Встроенная раскладка: Graphviz не нужен
+!pragma layout smetana
+' Платёжный сервис — схема взаимодействия сервисов
+' Сплошная стрелка  -->  : синхронный вызов (REST / gRPC)
+' Пунктирная стрелка ..> : асинхронное взаимодействие (Event / SSE / вебхук)
+
+title Платёжный сервис — схема взаимодействия
+
+top to bottom direction
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam ArrowFontSize 11
+skinparam linetype ortho
+
+actor "Клиент\n(web / mobile)" as Client
+
+cloud "PSP\n(внешний провайдер)" as PSP #FFF3E0
+
+package "Вход" {
+  component "API Gateway" as APIGW #E3F2FD
+}
+
+package "Синхронные сервисы (gRPC)" {
+  component "Authorization Service" as Auth
+  component "User Service" as User
+  component "Payment Service\n(оркестратор саги)" as Payment #E8F5E9
+  database "Outbox\n(таблица в БД Payment)" as Outbox #E8F5E9
+  component "Fraud Service" as Fraud
+  component "Wallet Service\n(Ledger, balances)" as Wallet #E8F5E9
+  component "PSP Gateway Service\n(ACL, вебхуки, сверка)" as PspGw #FFF3E0
+}
+
+queue "Kafka" as Kafka #F3E5F5
+
+package "Асинхронные потребители (Pub/Sub)" {
+  component "Transaction History Service\n(CQRS: read model)" as History
+  component "Receipt Service" as Receipt
+  component "Notification Service" as Notification
+  component "Analytics Service" as Analytics
+  component "Audit Service" as Audit
+}
+
+' --- Клиент ---
+Client --> APIGW : REST /api/v1
+APIGW ..> Client : SSE\n(статус платежа)
+
+' --- API Gateway → сервисы ---
+APIGW --> Auth : gRPC\nлогин, проверка JWT
+APIGW --> User : gRPC\nпрофиль
+APIGW --> Wallet : gRPC\nбаланс
+APIGW --> Payment : gRPC\nсоздать платёж, статус,\nWatchPayment (stream)
+APIGW --> History : gRPC\nистория операций
+
+' --- Сага Payment Service ---
+Payment --> Fraud : gRPC\nCheck
+Payment --> Wallet : gRPC\nReserve / Commit /\nCancel / Credit
+Payment --> PspGw : gRPC\nоплата / выплата
+
+' --- Внешний провайдер ---
+PspGw --> PSP : REST\nAPI провайдера, реестр
+PSP ..> APIGW : REST вебхук\n(X-PSP-Signature)
+APIGW ..> PspGw : вебхук
+PspGw --> Wallet : gRPC\nпроводки psp-clearing\n(сверка)
+
+' --- События ---
+Payment --> Outbox : событие в той же\nтранзакции, что статус
+Outbox ..> Kafka : PaymentCompleted /\nDeclined / Failed
+PspGw ..> Kafka : PspOperation*
+Kafka ..> Payment : итоги PSP
+
+Kafka ..> History
+Kafka ..> Receipt : только\nPaymentCompleted
+Kafka ..> Notification
+Kafka ..> Analytics
+Kafka ..> Audit
+
+legend right
+  |= Стрелка |= Значение |
+  | —— | синхронно (REST / gRPC) |
+  | - - - | асинхронно (Event / SSE / вебхук) |
+endlegend
+
+@enduml
