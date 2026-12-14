@@ -1,0 +1,168 @@
+@startuml 01-data-model
+' Встроенная раскладка: Graphviz не нужен
+!pragma layout smetana
+' Модель данных денежного контура: Wallet, Payment, PSP Gateway.
+' Сплошная связь — внешний ключ внутри одной БД сервиса.
+' Пунктир — ссылка по id на данные другого сервиса (без FK: у каждого сервиса своя БД).
+
+title Модель данных денежного контура
+
+hide circle
+skinparam linetype ortho
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam ArrowFontSize 11
+
+package "Wallet Service" #E8F5E9 {
+  entity "accounts" as accounts {
+    * account_id : string <<PK>>
+    --
+    * type : USER_WALLET | SYSTEM
+    user_id : string <<id из User>>
+    * currency : char(3)
+    * status : ACTIVE | BLOCKED
+    * created_at : timestamp
+  }
+
+  entity "ledger_entries" as entries {
+    * entry_id : uuid <<PK>>
+    --
+    * operation_id : string
+    * account_id : string <<FK>>
+    * amount_minor : bigint  (+ зачисление / − списание)
+    * currency : char(3)
+    * created_at : timestamp
+  }
+
+  entity "balances" as balances {
+    * account_id : string <<PK, FK>>
+    --
+    * balance_minor : bigint
+    * version : bigint
+    * updated_at : timestamp
+  }
+
+  entity "reservations" as reservations {
+    * reservation_id : uuid <<PK>>
+    --
+    * operation_id : string <<UNIQUE>>
+    * account_id : string <<FK>>
+    * amount_minor : bigint
+    * status : RESERVED | COMMITTED | CANCELLED
+    * mode : AUTO_EXPIRE | HOLD
+    expires_at : timestamp  (пусто для HOLD)
+  }
+}
+
+package "Payment Service" #E3F2FD {
+  entity "operations" as operations {
+    * operation_id : string <<PK>>  (paymentId / topupId / withdrawalId)
+    --
+    * type : TRANSFER | TOPUP | WITHDRAWAL
+    * user_id : string
+    * status : CREATED … COMPLETED | DECLINED | FAILED
+    from_account_id : string
+    to_account_id : string
+    card_token : string
+    * amount_minor : bigint
+    * currency : char(3)
+    reservation_id : uuid
+    failure_code : string
+    * created_at : timestamp
+    * updated_at : timestamp
+  }
+
+  entity "operation_status_history" as history {
+    * operation_id : string <<PK, FK>>
+    * changed_at : timestamp <<PK>>
+    --
+    * status : string
+  }
+
+  entity "idempotency_keys" as idem {
+    * user_id : string <<PK>>
+    * idempotency_key : uuid <<PK>>
+    --
+    * request_hash : string
+    * operation_id : string <<FK>>
+    * response : json
+    * expires_at : timestamp  (создание + 24 ч)
+  }
+
+  entity "outbox" as outbox {
+    * event_id : uuid <<PK>>
+    --
+    * aggregate_id : string  (operation_id)
+    * event_type : string
+    * payload : json
+    * created_at : timestamp
+    published_at : timestamp
+  }
+}
+
+package "PSP Gateway Service" #FFF3E0 {
+  entity "psp_operations" as pspops {
+    * operation_id : string <<PK>>  (topupId / withdrawalId)
+    --
+    * kind : PAYMENT | PAYOUT
+    psp_reference : string  (id у провайдера)
+    * amount_minor : bigint
+    * currency : char(3)
+    * status : PENDING | SUCCEEDED | FAILED
+    payment_url : string
+    last_polled_at : timestamp
+    * created_at : timestamp
+  }
+
+  entity "psp_webhook_events" as webhooks {
+    * event_id : string <<PK>>  (eventId от PSP)
+    --
+    * operation_id : string <<FK>>
+    * type : string
+    * raw_payload : json
+    * received_at : timestamp
+  }
+
+  entity "outbox" as pspoutbox {
+    * event_id : uuid <<PK>>
+    --
+    * aggregate_id : string  (operation_id)
+    * event_type : PspOperationSucceeded | PspOperationFailed
+    * payload : json
+    * created_at : timestamp
+    published_at : timestamp
+  }
+
+  entity "reconciliation_mismatches" as mismatches {
+    * mismatch_id : uuid <<PK>>
+    --
+    * run_date : date
+    operation_id : string
+    * kind : MISSING_IN_LEDGER | MISSING_AT_PSP | AMOUNT_DIFF
+    * psp_amount_minor : bigint
+    * ledger_amount_minor : bigint
+    * status : OPEN | RESOLVED
+  }
+}
+
+' --- Внутри Wallet ---
+accounts ||--o{ entries
+accounts ||--|| balances
+accounts ||--o{ reservations
+
+' --- Внутри Payment ---
+operations ||--o{ history
+operations ||--o{ idem
+operations ||--o{ outbox
+
+' --- Внутри PSP Gateway ---
+pspops ||--o{ webhooks
+pspops ||--o{ pspoutbox
+
+' --- Между сервисами: только по id ---
+operations .. reservations : reservation_id
+operations .. entries : operation_id
+operations .. pspops : operation_id
+pspops |o--o{ mismatches
+
+@enduml
