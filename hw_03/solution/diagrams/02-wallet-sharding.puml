@@ -1,0 +1,51 @@
+@startuml 02-wallet-sharding
+' Встроенная раскладка: Graphviz не нужен
+!pragma layout smetana
+' Шардирование Wallet Service (Ledger): ключ, распределение, типовой и межшардовый запрос.
+
+title Шардирование Wallet Service (Ledger)
+
+top to bottom direction
+skinparam componentStyle rectangle
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam ArrowFontSize 11
+
+component "Payment Service\n(сага)" as Payment #E3F2FD
+
+component "Wallet Service — роутер\n\nbucket = hash(user_id) % 1024\n(при создании счёта, пишется в account_id)\nкарта «bucket → шард» (в памяти)" as Router #E8F5E9
+
+database "Шард 1\nbuckets 0–127" as S1 #E8F5E9
+database "Шард 2\nbuckets 128–255" as S2 #E8F5E9
+database "…" as Sx
+database "Шард 8\nbuckets 896–1023" as S8 #E8F5E9
+
+note right of S1
+  В каждом шарде — все данные своих счетов:
+  accounts, ledger_entries, balances, reservations
+  + свои системные счета:
+  psp-clearing-1, transit-1
+end note
+
+note left of Router
+  **Типовой запрос** — баланс, Reserve, Commit:
+  bucket зашит в account_id (w-0137-…) → один шард.
+  Проводки, баланс и резерв одного счёта
+  всегда в одном шарде → локальная ACID-транзакция.
+end note
+
+Payment --> Router : gRPC\nReserve / Commit / Credit
+Router --> S1
+Router --> S2
+Router ..> Sx
+Router --> S8
+
+note bottom of S2
+  **Перевод между шардами** (wallet-1 на шарде 1 → wallet-2 на шарде 2):
+  1) Commit на шарде 1: wallet-1 −100000, transit-1 +100000
+  2) Credit на шарде 2: transit-2 −100000, wallet-2 +100000
+  В каждом шарде сумма проводок = 0. Шаги идемпотентны по operation_id,
+  сага повторяет шаг 2 до успеха. Если оба счёта в одном шарде — одна транзакция.
+end note
+
+@enduml
