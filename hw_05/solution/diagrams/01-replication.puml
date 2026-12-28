@@ -1,0 +1,67 @@
+@startuml 01-replication
+!pragma layout smetana
+' Репликация критичных БД в основном регионе (3 зоны) и копии в DR-регион.
+
+title Репликация БД: основной регион us-east-1 (3 зоны) → DR-регион us-west-2
+
+top to bottom direction
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam ArrowFontSize 11
+
+rectangle "Зона A" as AZA #F1F8E9 {
+  database "Wallet шарды 1–2\nосновной" as WA #C8E6C9
+  database "Wallet шарды 3–4\nсинхр. реплика" as WA2 #FFF9C4
+  database "Payment, PSP GW,\nAuth, User\nосновной" as PA #C8E6C9
+  queue "Kafka\nброкер 1" as K1 #E3F2FD
+  database "Redis\nосновной" as RA #FCE4EC
+  database "Cassandra\nреплика 1" as CA #EDE7F6
+}
+
+rectangle "Зона B" as AZB #F1F8E9 {
+  database "Wallet шарды 1–2\nсинхр. реплика" as WB #FFF9C4
+  database "Wallet шарды 3–4\nосновной" as WB2 #C8E6C9
+  database "Payment, PSP GW,\nAuth, User\nсинхр. реплика" as PB #FFF9C4
+  queue "Kafka\nброкер 2" as K2 #E3F2FD
+  database "Redis\nреплика" as RB #FCE4EC
+  database "Cassandra\nреплика 2" as CB #EDE7F6
+}
+
+rectangle "Зона C" as AZC #F1F8E9 {
+  queue "Kafka\nброкер 3" as K3 #E3F2FD
+  database "Redis\nреплика" as RC #FCE4EC
+  database "Cassandra\nреплика 3" as CC #EDE7F6
+  database "MongoDB, ClickHouse\n(узлы по зонам)" as MC #EDE7F6
+}
+
+rectangle "DR-регион us-west-2" as DR #FFF3E0 {
+  database "Реплики PostgreSQL\n(все шарды Wallet, Payment,\nPSP GW, Auth, User)" as DRPG #FFE0B2
+  queue "Kafka (зеркало)" as DRK #FFE0B2
+  storage "S3: бэкапы\n(PostgreSQL: снимки + WAL;\nостальные БД: снимки)" as DRS3 #FFE0B2
+}
+
+WA --> WB : синхронно\n(RPO 0)
+WB2 --> WA2 : синхронно
+PA --> PB : синхронно
+K1 -- K2 : RF = 3,\nmin.insync = 2
+K2 -- K3
+RA ..> RB : асинхронно
+RA ..> RC : асинхронно
+CA .. CB : RF = 3
+CB .. CC
+
+WA ..> DRPG : асинхронно\n(lag < 1 с)
+PA ..> DRPG : асинхронно
+K1 ..> DRK : MirrorMaker 2
+PA ..> DRS3 : бэкапы\n(копия между регионами)
+
+legend right
+  Сплошная линия — синхронная запись
+  (подтверждение только после реплики).
+  Пунктир — асинхронная копия.
+  Зелёный — основной узел, жёлтый — синхронная реплика.
+  Cassandra, MongoDB, ClickHouse в DR:
+  ежедневные снимки в S3 + Kafka за 30 дней.
+  Redis в DR стартует пустым.
+endlegend
+@enduml
