@@ -1,0 +1,53 @@
+@startuml 02-dr
+!pragma layout smetana
+' План DR: warm standby, ручное переключение на us-west-2 при падении региона.
+
+title DR: переключение на резервный регион (warm standby, RTO 1 ч, RPO ≤ 1 мин)
+
+top to bottom direction
+skinparam shadowing false
+skinparam defaultFontName Arial
+skinparam ArrowFontSize 11
+
+actor "Клиенты" as Client
+cloud "PSP\n(вебхуки на домен)" as PSP
+component "Route 53\nfailover DNS, TTL 60 с" as DNS #E3F2FD
+
+rectangle "us-east-1 — основной (упал)" as East #FFEBEE {
+  component "EKS: 7 узлов\nвсе сервисы" as EastK8s
+  database "PostgreSQL\n(основные + синхр. реплики)" as EastPG
+  queue "Kafka" as EastK
+}
+
+rectangle "us-west-2 — резервный" as West #E8F5E9 {
+  component "EKS: 2 узла → 7 узлов\n(шаг 4)" as WestK8s
+  database "Реплики PostgreSQL\n→ основные (шаг 3)" as WestPG
+  queue "Kafka-зеркало\n→ основной (шаг 3)" as WestK
+  storage "S3: бэкапы,\nобразы, секреты" as WestS3
+  component "Сверка Payment ↔ Wallet ↔ PSP\nпо operation_id (шаг 5)" as Recon #FFF9C4
+}
+
+Client --> DNS
+PSP --> DNS
+DNS ..> East : до сбоя
+DNS --> West : после шага 6
+
+EastPG ..> WestPG : асинхронная репликация
+EastK ..> WestK : MirrorMaker 2
+EastPG ..> WestS3 : копии бэкапов
+
+WestK8s --> WestPG
+WestK8s --> WestK
+Recon --> WestPG
+Recon --> PSP : запрос статуса\nоперации
+
+note bottom of West
+  1. Обнаружение, решение руководителя инцидента (0–15 мин)
+  2. Остановка записи в старом регионе — fencing (15–20)
+  3. Продвижение реплик PostgreSQL и Kafka (20–35)
+  4. Масштабирование EKS, запуск сервисов (20–40)
+  5. Сверка последних 15 мин до сбоя (35–50)
+  6. DNS → us-west-2: чтение → переводы → PSP (50–60)
+  7. Класс 3 пересобирается из Kafka и S3 (до 4–24 ч)
+end note
+@enduml
